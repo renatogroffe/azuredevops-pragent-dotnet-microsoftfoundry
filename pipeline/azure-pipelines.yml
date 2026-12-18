@@ -1,0 +1,153 @@
+trigger: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: vg-pr-agent-foundry
+  - name: DOCKER_IMAGE
+    value: 'pragent/pr-agent:latest'
+
+# Referência ao grupo de variáveis que contém os segredos
+# Deve ser criado manualmente no Azure DevOps:
+# Pipelines → Library → Variable groups → vg-pr-agent
+# Variáveis:
+#  - AZURE_DEVOPS_TOKEN (PAT)
+#  - FOUNDRY_API_KEY (segredo)
+#  - FOUNDRY_API_BASE (exemplo: https://<recurso>.openai.azure.com)
+#  - FOUNDRY_DEPLOYMENT_NAME
+#  - FOUNDRY_API_VERSION (opcional, padrão: 2024-10-21)
+#
+# Gatilho do pipeline:
+# Este pipeline é iniciado automaticamente pelas Políticas de Branch (configuradas manualmente no Azure DevOps)
+# quando um PR é criado para os branches: main, dev, test
+# Não utiliza gatilho manual nem gatilho por push
+
+stages:
+  - stage: CodeReview
+    displayName: 'PR-Agent Code Review'
+    jobs:
+      - job: AnalyzeCode
+        displayName: 'Analyze with PR-Agent'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - script: |
+              # Cria o diretório de logs
+              mkdir -p .pr-agent/logs
+
+              if [ -z "$PULL_REQUEST_ID" ]; then
+                echo "This pipeline must run for an Azure DevOps pull request."
+                exit 1
+              fi
+
+              if [ -z "$FOUNDRY_DEPLOYMENT_NAME" ]; then
+                echo "##vso[task.logissue type=error]A variável FOUNDRY_DEPLOYMENT_NAME não foi configurada no grupo vg-pr-agent."
+                exit 1
+              fi
+              if [[ "$FOUNDRY_DEPLOYMENT_NAME" == *'$('* ]]; then
+                echo "##vso[task.logissue type=error]FOUNDRY_DEPLOYMENT_NAME não foi resolvida pelo Azure DevOps. Verifique o grupo vg-pr-agent."
+                exit 1
+              fi
+
+              if [ -z "$FOUNDRY_API_BASE" ]; then
+                echo "##vso[task.logissue type=error]A variável FOUNDRY_API_BASE não foi configurada no grupo vg-pr-agent."
+                exit 1
+              fi
+
+              if [ -z "$FOUNDRY_API_KEY" ]; then
+                echo "##vso[task.logissue type=error]A variável FOUNDRY_API_KEY não foi configurada como segredo no grupo vg-pr-agent."
+                exit 1
+              fi
+
+              export FOUNDRY_MODEL="azure/${FOUNDRY_DEPLOYMENT_NAME}"
+              cp ".pr-agent/config.toml" ".pr-agent/config.runtime.toml"
+              sed -i "s|__FOUNDRY_MODEL__|${FOUNDRY_MODEL}|g" ".pr-agent/config.runtime.toml"
+              echo "Modelo configurado: ${FOUNDRY_MODEL}"
+
+              PR_URL="${COLLECTION_URI%/}/${TEAM_PROJECT}/_git/${REPOSITORY_NAME}/pullrequest/${PULL_REQUEST_ID}"
+              echo "PR_URL=$PR_URL"
+
+              export AZURE_API_VERSION="${AZURE_API_VERSION:-2024-10-21}"
+              rm -f "$REVIEW_OUTPUT_FILE"
+
+              # Executa a análise do PR-Agent com Docker
+              # As credenciais vêm do grupo de variáveis (vg-pr-agent)
+              set +e
+              docker run --rm \
+                -e config__git_provider \
+                -e "CONFIG__MODEL=${FOUNDRY_MODEL}" \
+                -e "CONFIG__FALLBACK_MODELS=[\"${FOUNDRY_MODEL}\"]" \
+                -e "CONFIG__CUSTOM_MODEL_MAX_TOKENS=4096" \
+                -e azure_devops__org \
+                -e azure_devops__pat \
+                -e AZURE_API_KEY \
+                -e AZURE_API_BASE \
+                -e AZURE_API_VERSION \
+                -v "$(System.DefaultWorkingDirectory)/.pr-agent/config.runtime.toml:/app/pr_agent/settings/.secrets.toml:ro" \
+                -v "$(System.DefaultWorkingDirectory)/.pr-agent/logs:/app/logs" \
+                "$DOCKER_IMAGE" \
+                --pr_url="$PR_URL" \
+                --json-output=/app/logs/pr-agent-review.json \
+                review
+              PR_AGENT_EXIT_CODE=$?
+
+              if [ "$PR_AGENT_EXIT_CODE" -ne 0 ]; then
+                echo "##vso[task.logissue type=error]PR-Agent failed. The pull request has problems and cannot be approved."
+                echo "##vso[task.complete result=Failed;]PR-Agent review failed with exit code $PR_AGENT_EXIT_CODE"
+                exit "$PR_AGENT_EXIT_CODE"
+              fi
+
+              if [ ! -s "$REVIEW_OUTPUT_FILE" ]; then
+                echo "##vso[task.logissue type=error]PR-Agent did not generate structured review output."
+                echo "##vso[task.complete result=Failed;]The pull request review could not be validated."
+                exit 1
+              fi
+
+              FINDINGS_COUNT="$(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], encoding="utf-8")); print(len(data.get("review", {}).get("key_issues_to_review") or []))' "$REVIEW_OUTPUT_FILE")"
+              if [ "$FINDINGS_COUNT" -gt 0 ]; then
+                echo "##vso[task.logissue type=error]PR-Agent found $FINDINGS_COUNT problem(s). The pull request has problems and cannot be approved."
+                echo "##vso[task.complete result=Failed;]PR-Agent reported $FINDINGS_COUNT actionable finding(s)."
+                exit 1
+              fi
+
+              echo "PR-Agent review completed successfully."
+            displayName: 'Run PR-Agent Analysis'
+            continueOnError: false
+            env:
+              config__git_provider: azure
+              azure_devops__org: $(System.CollectionUri)
+              azure_devops__pat: $(AZURE_DEVOPS_TOKEN)
+              FOUNDRY_DEPLOYMENT_NAME: $(FOUNDRY_DEPLOYMENT_NAME)
+              FOUNDRY_API_KEY: $(FOUNDRY_API_KEY)
+              FOUNDRY_API_BASE: $(FOUNDRY_API_BASE)
+              FOUNDRY_API_VERSION: $(FOUNDRY_API_VERSION)
+              AZURE_API_KEY: $(FOUNDRY_API_KEY)
+              AZURE_API_BASE: $(FOUNDRY_API_BASE)
+              AZURE_API_VERSION: $(FOUNDRY_API_VERSION)
+              DOCKER_IMAGE: $(DOCKER_IMAGE)
+              REVIEW_OUTPUT_FILE: $(System.DefaultWorkingDirectory)/.pr-agent/logs/pr-agent-review.json
+              PULL_REQUEST_ID: $(System.PullRequest.PullRequestId)
+              COLLECTION_URI: $(System.CollectionUri)
+              TEAM_PROJECT: $(System.TeamProject)
+              REPOSITORY_NAME: $(Build.Repository.Name)
+
+          - script: |
+              # Exibe os logs da análise
+              if [ -d ".pr-agent/logs" ]; then
+                echo "##[group]PR-Agent Analysis Logs"
+                find .pr-agent/logs -type f -exec echo "File: {}" \; -exec cat {} \;
+                echo "##[endgroup]"
+              fi
+            displayName: 'Show Analysis Logs'
+            condition: always()
+
+          - script: |
+              rm -rf "$LOGS_DIRECTORY"
+              rm -f "$RUNTIME_CONFIG"
+            displayName: 'Remove logs'
+            condition: always()
+            env:
+              LOGS_DIRECTORY: $(System.DefaultWorkingDirectory)/.pr-agent/logs
+              RUNTIME_CONFIG: $(System.DefaultWorkingDirectory)/.pr-agent/config.runtime.toml

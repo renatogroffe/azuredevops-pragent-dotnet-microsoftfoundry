@@ -1,0 +1,56 @@
+[github]
+# GitHub Configuration - NOT USED (using Azure DevOps only)
+# Leave all empty
+
+[azure_devops]
+# Azure DevOps Configuration
+# org = "" # Supplied by azure_devops__org in the pipeline
+# pat = "" # Supplied by azure_devops__pat in the pipeline
+# api_version = "7.0"
+
+[pr_agent]
+# Core Analysis Settings
+max_model_tokens = 4096
+fallback_to_gpt35 = false
+
+# PR Analysis Configuration
+[pr_code_suggestions]
+num_code_suggestions = 3
+code_suggestions_chunk_size = 500
+code_suggestions_temperature = 0.2
+
+[pr_description]
+max_description_length = 500
+temperature = 0.3
+
+[pr_reviewer]
+approve_pr_message = "✅ Padrões seguidos. Merge aprovado!"
+request_changes_message = "⚠️ Problemas detectados. Revisar feedback acima."
+extra_instructions = """
+Ao revisar código .NET/C#, aplique estas regras com prioridade:
+- Escreva todo o resultado da revisão, comentários e correções em português brasileiro.
+- Preserve nomes de símbolos, APIs, códigos, comandos e caminhos exatamente como aparecem no código.
+- CRÍTICO: não instanciar HttpClient diretamente. Usar HttpClient injetado, IHttpClientFactory ou cliente tipado registrado via DI.
+- CRÍTICO: não bloquear código assíncrono com .Result, .Wait() ou GetAwaiter().GetResult(). Métodos de I/O devem usar async/await, Task ou ValueTask e propagar CancellationToken quando disponível.
+- CRÍTICO: não silenciar exceções. Considere violação catch vazio, catch apenas com comentário, ou catch que não registra a falha, não produz uma falha explícita, não recupera o fluxo e não relança. Exemplo proibido: catch (InvalidOperationException) { /* ignorado */ }. Sem recuperação segura, exija logging contextual e relançamento com throw.
+- ALTO: cada classe e método deve ter responsabilidade única. Sinalize classes excessivamente grandes ou acima de aproximadamente 150 linhas.
+- ALTO: dependências devem ser recebidas pelo construtor ou por abstrações registradas no contêiner de DI. Evite instanciar colaboradores internos diretamente.
+- MÉDIO: para valores anuláveis, prefira ?? e ??= quando forem claros; sinalize inicializações ou verificações de null desnecessariamente verbosas.
+- MÉDIO: recursos IDisposable ou IAsyncDisposable devem ser descartados corretamente com using ou await using; não descarte o mesmo recurso manualmente de forma redundante.
+Relate apenas problemas presentes no diff. Inclua linha, impacto e correção concreta. Não aprove o PR se houver qualquer violação crítica.
+"""
+
+[config]
+git_provider = "azure"
+model = "__FOUNDRY_MODEL__"
+fallback_models = ["__FOUNDRY_MODEL__"]
+custom_model_max_tokens = 4096
+response_language = "pt-BR"
+verbosity_level = 1
+max_retries = 3
+retry_delay = 2
+
+# Logging Configuration
+[logging]
+log_level = "INFO"
+
